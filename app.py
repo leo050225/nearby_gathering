@@ -1,4 +1,4 @@
-"""附近揪團｜第二階段整合程式：目前位置 + OSM 地圖點選 + 直線距離。"""
+"""海線約打・運動揪團｜整合程式：目前位置 + OSM 地圖點選 + 直線距離 + 關鍵字搜尋與額滿隱藏。"""
 from datetime import date, time
 import math
 import os
@@ -10,12 +10,24 @@ import streamlit as st
 from streamlit_folium import st_folium
 from streamlit_geolocation import streamlit_geolocation
 
-st.set_page_config(page_title="附近揪團", page_icon="📍", layout="wide")
+st.set_page_config(page_title="海線約打・運動揪團", page_icon="🏀", layout="wide")
+
+CATEGORIES = ["籃球鬥牛", "羽球零打", "排球Play", "夜跑重訓"]
+MAP_START = [24.2275, 120.5810]
 DEMO = [
-    {"id": "D001", "title": "下課一起吃飯", "category": "美食", "date": "2099-12-20", "time": "18:30", "place": "台中車站附近", "address": "台中市示範地址", "lat": 24.1368, "lng": 120.6850, "capacity": 5, "joined": 1, "host": "小安"},
-    {"id": "D002", "title": "週末桌遊團", "category": "桌遊", "date": "2099-12-21", "time": "14:00", "place": "草悟道附近", "address": "台中市示範地址", "lat": 24.1500, "lng": 120.6630, "capacity": 6, "joined": 1, "host": "阿哲"},
+    {
+        "id": "D001", "title": "下課三對三籃球鬥牛", "category": "籃球鬥牛",
+        "date": "2026-12-20", "time": "17:30", "place": "靜宜室外籃球場",
+        "address": "台中市沙鹿區台灣大道七段200號", "lat": 24.2272, "lng": 120.5815,
+        "capacity": 6, "joined": 3, "host": "Mamba24",
+    },
+    {
+        "id": "D002", "title": "週四晚間羽球雙打零打", "category": "羽球零打",
+        "date": "2026-12-21", "time": "19:00", "place": "沙鹿羽球館",
+        "address": "台中市沙鹿區鎮南路附近", "lat": 24.2345, "lng": 120.5630,
+        "capacity": 3, "joined": 3, "host": "小羽",
+    },
 ]
-MAP_START = [24.1368, 120.6850]
 
 
 def secret(name):
@@ -84,10 +96,11 @@ def show_flash_message():
         st.success(message)
 
 
-st.title("📍 附近揪團")
-st.caption("第二階段：瀏覽器定位、OpenStreetMap 點選、直線距離；未使用 Google Maps API Key。")
+st.title("🏀 海線約打・運動揪團")
+st.caption("靜宜與沙鹿周邊運動揪團平台：瀏覽器定位、OpenStreetMap 點選、直線距離計算與額滿篩選。")
 st.info("GAS 試算表雲端資料" if URL else "示範資料模式（只存在目前程式執行記憶體）")
 show_flash_message()
+
 with st.sidebar:
     st.header("我的位置")
     mode = st.radio("選擇出發位置", ["瀏覽器目前位置", "手動輸入座標"])
@@ -103,9 +116,9 @@ with st.sidebar:
         else:
             st.caption("按定位按鈕並允許瀏覽器存取位置；也可改用手動輸入。")
     else:
-        origin_lat = st.number_input("緯度", min_value=-90.0, max_value=90.0, value=24.1477, format="%.5f")
-        origin_lng = st.number_input("經度", min_value=-180.0, max_value=180.0, value=120.6736, format="%.5f")
-    category_filter = st.selectbox("活動類別", ["全部", "美食", "桌遊", "運動", "其他"])
+        origin_lat = st.number_input("緯度", min_value=-90.0, max_value=90.0, value=MAP_START[0], format="%.5f")
+        origin_lng = st.number_input("經度", min_value=-180.0, max_value=180.0, value=MAP_START[1], format="%.5f")
+    category_filter = st.selectbox("活動類別", ["全部"] + CATEGORIES)
     max_km = st.slider("距離範圍（直線）公里", 1, 50, 20)
     include_unknown = st.checkbox("顯示無法計算距離的活動", value=True)
     st.caption("無法計算距離時，可能是尚未允許定位或活動沒有座標。出發位置不寫入試算表。")
@@ -113,34 +126,63 @@ with st.sidebar:
 left, right = st.columns([1.4, 1])
 with left:
     st.header("活動清單")
+    keyword = st.text_input("活動名稱／地標關鍵字搜尋", placeholder="輸入關鍵字，例如：籃球、羽球、靜宜")
+    hide_full = st.checkbox("隱藏已額滿活動", value=False)
+    keyword_clean = keyword.strip().casefold()
+
     try:
         events = get_events()
     except Exception as exc:
         st.error(f"讀取失敗：{exc}")
         events = []
+
     shown = []
     for item in events:
         lat, lng = item.get("lat"), item.get("lng")
         try:
-            item["distance"] = distance_km(origin_lat, origin_lng, float(lat), float(lng)) if origin_lat is not None and origin_lng is not None and lat is not None and lng is not None else None
+            item["distance"] = (
+                distance_km(origin_lat, origin_lng, float(lat), float(lng))
+                if origin_lat is not None and origin_lng is not None and lat is not None and lng is not None
+                else None
+            )
         except (TypeError, ValueError):
             item["distance"] = None
+
         if category_filter != "全部" and item.get("category") != category_filter:
             continue
+
+        if keyword_clean:
+            title_text = str(item.get("title", "")).casefold()
+            place_text = str(item.get("place", "")).casefold()
+            if keyword_clean not in title_text and keyword_clean not in place_text:
+                continue
+
+        joined_count = int(item.get("joined", 0) or 0)
+        capacity_count = int(item.get("capacity", 0) or 0)
+        if hide_full and capacity_count > 0 and joined_count >= capacity_count:
+            continue
+
         if item["distance"] is None:
             if include_unknown:
                 shown.append(item)
         elif item["distance"] <= max_km:
             shown.append(item)
+
     shown.sort(key=lambda item: item["distance"] if item["distance"] is not None else math.inf)
     if not shown:
-        st.info("目前範圍內沒有符合條件的活動。")
+        st.info("目前條件下沒有符合的運動揪團。")
+
     for item in shown:
+        joined_count = int(item.get("joined", 0) or 0)
+        capacity_count = int(item.get("capacity", 0) or 0)
+        is_full = capacity_count > 0 and joined_count >= capacity_count
+        status_tag = "（已額滿）" if is_full else ""
+
         with st.container(border=True):
             st.subheader(item.get("title", "未命名活動"))
             st.write(f"{item.get('category', '')}｜{item.get('date', '')} {item.get('time', '')}")
             st.write(f"📍 {item.get('place', '')}｜{item.get('address', '')}")
-            st.write(f"主揪：{item.get('host', '')}　名額：{item.get('joined', 0)} / {item.get('capacity', 0)}")
+            st.write(f"主揪：{item.get('host', '')} 名額：{joined_count} / {capacity_count}{status_tag}")
             dist = item.get("distance")
             st.metric("直線距離", f"{dist:.1f} 公里" if dist is not None else "尚無座標或尚未定位")
             destination = f"{item.get('lat')},{item.get('lng')}" if item.get("lat") is not None else item.get("address", "")
@@ -150,8 +192,8 @@ with left:
                 url = f"https://www.google.com/maps/search/?api=1&query={quote_plus(str(destination))}"
             st.link_button("開啟 Google Maps 導航（網址連結）", url)
             with st.form(f"join_{item.get('id')}"):
-                name = st.text_input("報名暱稱", key=f"name_{item.get('id')}")
-                join = st.form_submit_button("報名")
+                name = st.text_input("報名暱稱", key=f"name_{item.get('id')}", disabled=is_full)
+                join = st.form_submit_button("已額滿" if is_full else "報名", disabled=is_full)
             if join:
                 try:
                     if URL:
@@ -178,7 +220,7 @@ with left:
 
 with right:
     st.header("在地圖選活動地點")
-    st.caption("地圖初始顯示台中車站附近；點地圖選點後，活動才會取得座標。地圖來源：© OpenStreetMap contributors。")
+    st.caption("地圖初始顯示靜宜大學體育場館周邊；點地圖選點後，活動才會取得座標。地圖來源：© OpenStreetMap contributors。")
     map_obj = folium.Map(location=st.session_state.map_center, zoom_start=st.session_state.map_zoom, tiles="OpenStreetMap", control_scale=True)
     if st.session_state.picked:
         selected = [float(st.session_state.pick_lat), float(st.session_state.pick_lng)]
@@ -213,21 +255,33 @@ with right:
         st.warning("尚未選擇地點。請先在地圖上點選位置，再建立活動。")
     with st.form("create_event"):
         title = st.text_input("活動名稱")
-        category = st.selectbox("類別", ["美食", "桌遊", "運動", "其他"])
+        category = st.selectbox("類別", CATEGORIES)
         event_date = st.date_input("日期", value=date.today())
         event_time = st.time_input("時間", value=time(18, 0))
-        place = st.text_input("地標/店家名稱", key="place")
+        place = st.text_input("地標/場館名稱", key="place")
         address = st.text_input("地址或補充說明", key="address")
         host = st.text_input("主揪暱稱")
-        capacity = st.number_input("名額（含主揪）", min_value=2, max_value=30, value=5)
+        capacity = st.number_input("名額（含主揪）", min_value=2, max_value=30, value=6)
         submit = st.form_submit_button("建立活動", type="primary")
     if submit:
         if not st.session_state.picked:
             st.warning("請先在地圖上點選位置，再建立活動。")
         elif not all([title.strip(), place.strip(), address.strip(), host.strip()]):
-            st.warning("請填活動、地標、地址和暱稱")
+            st.warning("請填活動、場館、地址和暱稱")
         else:
-            payload = {"action": "createEvent", "title": title.strip(), "category": category, "date": event_date.isoformat(), "time": event_time.strftime("%H:%M"), "place": place.strip(), "address": address.strip(), "capacity": int(capacity), "host": host.strip(), "lat": st.session_state.pick_lat, "lng": st.session_state.pick_lng}
+            payload = {
+                "action": "createEvent",
+                "title": title.strip(),
+                "category": category,
+                "date": event_date.isoformat(),
+                "time": event_time.strftime("%H:%M"),
+                "place": place.strip(),
+                "address": address.strip(),
+                "capacity": int(capacity),
+                "host": host.strip(),
+                "lat": st.session_state.pick_lat,
+                "lng": st.session_state.pick_lng,
+            }
             try:
                 if URL:
                     gas_post(payload)
@@ -243,5 +297,6 @@ with right:
                 st.rerun()
             except Exception as exc:
                 st.error(f"建立失敗：{exc}")
+
 st.divider()
 st.caption("距離是球面直線距離，不是開車/步行路程。地圖點位座標屬於活動資料；目前位置不存入試算表。")

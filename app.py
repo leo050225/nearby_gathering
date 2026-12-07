@@ -1,7 +1,9 @@
-"""海線約打・運動揪團｜整合程式：目前位置 + OSM 地圖點選 + 直線距離 + 關鍵字搜尋與額滿隱藏。"""
+"""海線約打・運動揪團｜整合程式：定位、OSM 點選、直線距離、搜尋/額滿過濾、名單檢視與 Nominatim 反查。"""
 from datetime import date, time
 import math
 import os
+import threading
+from time import monotonic, sleep
 from urllib.parse import quote_plus
 
 import folium
@@ -14,6 +16,11 @@ st.set_page_config(page_title="海線約打・運動揪團", page_icon="🏀", l
 
 CATEGORIES = ["籃球鬥牛", "羽球零打", "排球Play", "夜跑重訓"]
 MAP_START = [24.2275, 120.5810]
+NOMINATIM_URL = "https://nominatim.openstreetmap.org/reverse"
+NOMINATIM_USER_AGENT = "ShaluSportsGatheringApp/1.0 (Streamlit Educational Project)"
+_NOMINATIM_LOCK = threading.Lock()
+_LAST_NOMINATIM_TS = 0.0
+
 DEMO = [
     {
         "id": "D001", "title": "下課三對三籃球鬥牛", "category": "籃球鬥牛",
@@ -28,6 +35,14 @@ DEMO = [
         "capacity": 3, "joined": 3, "host": "小羽",
     },
 ]
+DEMO_JOINS = [
+    {"eventId": "D001", "name": "Mamba24"},
+    {"eventId": "D001", "name": "阿豪"},
+    {"eventId": "D001", "name": "阿凱"},
+    {"eventId": "D002", "name": "小羽"},
+    {"eventId": "D002", "name": "大衛"},
+    {"eventId": "D002", "name": "小晴"},
+]
 
 
 def secret(name):
@@ -41,14 +56,20 @@ URL, TOKEN = secret("GAS_WEB_APP_URL"), secret("GAS_API_TOKEN")
 if "demo_events" not in st.session_state:
     st.session_state.demo_events = [dict(item) for item in DEMO]
 if "demo_joins" not in st.session_state:
-    st.session_state.demo_joins = [{"eventId": item["id"], "name": item["host"]} for item in DEMO]
+    st.session_state.demo_joins = [dict(item) for item in DEMO_JOINS]
 for key, value in {
     "pick_lat": MAP_START[0], "pick_lng": MAP_START[1], "picked": False,
     "handled_click": None, "map_center": MAP_START[:], "map_zoom": 15, "map_key_id": 0,
     "place": "", "address": "", "origin_lat": None, "origin_lng": None,
+    "geocode_notice": "",
 }.items():
     if key not in st.session_state:
         st.session_state[key] = value
+
+if st.session_state.pop("clear_location_inputs", False):
+    st.session_state.place = ""
+    st.session_state.address = ""
+    st.session_state.geocode_notice = ""
 
 
 def request_api(endpoint, token, payload):
@@ -72,12 +93,82 @@ def fetch_events(endpoint, token):
     return request_api(endpoint, token, {"action": "listEvents"}).get("events", [])
 
 
+@st.cache_data(ttl=20)
+def fetch_joins(endpoint, token):
+    return request_api(endpoint, token, {"action": "listJoins"}).get("joins", [])
+
+
 def get_events():
     if URL:
         if not TOKEN:
             raise RuntimeError("請設定 GAS_API_TOKEN")
         return fetch_events(URL, TOKEN)
     return st.session_state.demo_events
+
+
+def get_joins():
+    if URL:
+        if not TOKEN:
+            raise RuntimeError("請設定 GAS_API_TOKEN")
+        return fetch_joins(URL, TOKEN)
+    return st.session_state.demo_joins
+
+
+@st.cache_data(ttl=3600, show_spinner=False)
+def reverse_geocode(lat, lng):
+    """串接 OpenStreetMap Nominatim 反向地理編碼（遵守每秒最多 1 次請求與 User-Agent 規範）。"""
+    global _LAST_NOMINATIM_TS
+    with _NOMINATIM_LOCK:
+        elapsed = monotonic() - _LAST_NOMINATIM_TS
+        if elapsed < 1.05:
+            sleep(1.05 - elapsed)
+        try:
+            response = requests.get(
+                NOMINATIM_URL,
+                params={
+                    "format": "jsonv2",
+                    "lat": f"{lat:.6f}",
+                    "lon": f"{lng:.6f}",
+                    "zoom": 18,
+                    "addressdetails": 1,
+                    "accept-language": "zh-TW",
+                },
+                headers={"User-Agent": NOMINATIM_USER_AGENT},
+                timeout=10,
+            )
+            response.raise_for_status()
+            data = response.json()
+        finally:
+            _LAST_NOMINATIM_TS = monotonic()
+
+    if not isinstance(data, dict) or data.get("error"):
+        return "", ""
+
+    addr = data.get("address") or {}
+    place = str(
+        data.get("name")
+        or addr.get("amenity")
+        or addr.get("leisure")
+        or addr.get("sport")
+        or addr.get("building")
+        or addr.get("shop")
+        or addr.get("road")
+        or addr.get("suburb")
+        or ""
+    ).strip()
+
+    city = addr.get("city") or addr.get("county") or ""
+    district = addr.get("city_district") or addr.get("town") or addr.get("district") or ""
+    road = addr.get("road") or addr.get("pedestrian") or addr.get("footway") or ""
+    house_number = str(addr.get("house_number") or "").strip()
+    if house_number and house_number.isdigit():
+        house_number = f"{house_number}號"
+
+    if city or district or road:
+        address = f"{city}{district}{road}{house_number}".strip()
+    else:
+        address = str(data.get("display_name") or "").strip()
+    return place, address
 
 
 def distance_km(lat1, lng1, lat2, lng2):
@@ -97,7 +188,7 @@ def show_flash_message():
 
 
 st.title("🏀 海線約打・運動揪團")
-st.caption("靜宜與沙鹿周邊運動揪團平台：瀏覽器定位、OpenStreetMap 點選、直線距離計算與額滿篩選。")
+st.caption("靜宜與沙鹿周邊運動揪團平台：瀏覽器定位、OpenStreetMap 點選與地標自動反查、直線距離計算、名單檢視與額滿篩選。")
 st.info("GAS 試算表雲端資料" if URL else "示範資料模式（只存在目前程式執行記憶體）")
 show_flash_message()
 
@@ -133,8 +224,19 @@ with left:
     try:
         events = get_events()
     except Exception as exc:
-        st.error(f"讀取失敗：{exc}")
+        st.error(f"讀取活動失敗：{exc}")
         events = []
+
+    joins_by_event = {}
+    joins_error = ""
+    try:
+        for row in get_joins():
+            eid = str(row.get("eventId", ""))
+            member_name = str(row.get("name", "")).strip()
+            if eid and member_name:
+                joins_by_event.setdefault(eid, []).append(member_name)
+    except Exception as exc:
+        joins_error = str(exc)
 
     shown = []
     for item in events:
@@ -177,12 +279,27 @@ with left:
         capacity_count = int(item.get("capacity", 0) or 0)
         is_full = capacity_count > 0 and joined_count >= capacity_count
         status_tag = "（已額滿）" if is_full else ""
+        members = joins_by_event.get(str(item.get("id", "")), [])
 
         with st.container(border=True):
             st.subheader(item.get("title", "未命名活動"))
             st.write(f"{item.get('category', '')}｜{item.get('date', '')} {item.get('time', '')}")
             st.write(f"📍 {item.get('place', '')}｜{item.get('address', '')}")
             st.write(f"主揪：{item.get('host', '')} 名額：{joined_count} / {capacity_count}{status_tag}")
+
+            with st.expander(f"查看已報名成員（{len(members) if not joins_error else joined_count} 人）"):
+                if joins_error:
+                    st.warning(f"無法載入名單（請確認 GAS 已更新並建立新版本部署）：{joins_error}")
+                elif members:
+                    host_name = str(item.get("host", "")).strip()
+                    lines = []
+                    for idx, member in enumerate(members, start=1):
+                        role_tag = "（主揪）" if idx == 1 and member == host_name else ""
+                        lines.append(f"{idx}. {member}{role_tag}")
+                    st.markdown("\n".join(lines))
+                else:
+                    st.caption("目前尚無報名紀錄。")
+
             dist = item.get("distance")
             st.metric("直線距離", f"{dist:.1f} 公里" if dist is not None else "尚無座標或尚未定位")
             destination = f"{item.get('lat')},{item.get('lng')}" if item.get("lat") is not None else item.get("address", "")
@@ -199,6 +316,7 @@ with left:
                     if URL:
                         gas_post({"action": "joinEvent", "eventId": item["id"], "name": name})
                         fetch_events.clear()
+                        fetch_joins.clear()
                     else:
                         target = next(row for row in st.session_state.demo_events if row["id"] == item["id"])
                         if not name.strip():
@@ -220,7 +338,7 @@ with left:
 
 with right:
     st.header("在地圖選活動地點")
-    st.caption("地圖初始顯示靜宜大學體育場館周邊；點地圖選點後，活動才會取得座標。地圖來源：© OpenStreetMap contributors。")
+    st.caption("地圖初始顯示靜宜大學體育場館周邊；點地圖選點後會自動查詢建議地標與地址。資料來源：© OpenStreetMap contributors（Nominatim）。")
     map_obj = folium.Map(location=st.session_state.map_center, zoom_start=st.session_state.map_zoom, tiles="OpenStreetMap", control_scale=True)
     if st.session_state.picked:
         selected = [float(st.session_state.pick_lat), float(st.session_state.pick_lng)]
@@ -248,11 +366,27 @@ with right:
                 st.session_state.handled_click = new_click
                 st.session_state.pick_lat, st.session_state.pick_lng = new_click
                 st.session_state.picked = True
+                try:
+                    suggested_place, suggested_address = reverse_geocode(round(new_click[0], 5), round(new_click[1], 5))
+                    if suggested_place:
+                        st.session_state.place = suggested_place
+                    if suggested_address:
+                        st.session_state.address = suggested_address
+                    if suggested_place or suggested_address:
+                        st.session_state.geocode_notice = "已透過 OpenStreetMap Nominatim 自動帶入建議地標與地址（可自行修改）。"
+                    else:
+                        st.session_state.geocode_notice = "已取得座標，但此處查無地標資料，請手動輸入。"
+                except Exception:
+                    st.session_state.geocode_notice = "已取得座標，但自動查詢地標暫時失敗，請手動輸入。"
                 st.rerun()
+
     if st.session_state.picked:
         st.caption(f"已選位置：{st.session_state.pick_lat:.5f}, {st.session_state.pick_lng:.5f}")
+        if st.session_state.geocode_notice:
+            st.info(st.session_state.geocode_notice)
     else:
         st.warning("尚未選擇地點。請先在地圖上點選位置，再建立活動。")
+
     with st.form("create_event"):
         title = st.text_input("活動名稱")
         category = st.selectbox("類別", CATEGORIES)
@@ -286,6 +420,7 @@ with right:
                 if URL:
                     gas_post(payload)
                     fetch_events.clear()
+                    fetch_joins.clear()
                 else:
                     event_id = f"D{len(st.session_state.demo_events) + 1:03}"
                     st.session_state.demo_events.append({**payload, "id": event_id, "joined": 1})
@@ -293,10 +428,11 @@ with right:
                 st.session_state.picked = False
                 st.session_state.handled_click = None
                 st.session_state.map_key_id += 1
+                st.session_state.clear_location_inputs = True
                 st.session_state.success_message = "活動已建立。若要再開一團，請重新在地圖上點選位置。"
                 st.rerun()
             except Exception as exc:
                 st.error(f"建立失敗：{exc}")
 
 st.divider()
-st.caption("距離是球面直線距離，不是開車/步行路程。地圖點位座標屬於活動資料；目前位置不存入試算表。")
+st.caption("距離是球面直線距離，不是開車/步行路程。地圖點位座標屬於活動資料；目前位置不存入試算表。地圖與反向地理編碼來源：© OpenStreetMap contributors / Nominatim。")
